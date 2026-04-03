@@ -29,13 +29,15 @@ func (e *Emulator) SendKey(k uv.KeyEvent) {
 
 // keySequence returns the bytes a key event sends to the program.
 func (e *Emulator) keySequence(k uv.KeyEvent) string {
+	if seq, ok := e.kittyKeySequence(k); ok {
+		return seq
+	}
+
 	var seq string
 
 	ack := e.isModeSet(ansi.ModeCursorKeys)    // Application cursor keys mode
 	akk := e.isModeSet(ansi.ModeNumericKeypad) // Application keypad keys mode
 
-	//nolint:godox
-	// TODO: Support Kitty, CSI u, and XTerm modifyOtherKeys.
 	switch key := k.(type) {
 	case KeyPressEvent:
 		if s, ok := modifiedKeySeq(key); ok {
