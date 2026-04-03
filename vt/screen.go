@@ -111,9 +111,15 @@ func (s *Screen) Resize(width int, height int) {
 		s.buf.Resize(width, height)
 		s.buf.Touched = nil
 	}
+	s.resetUsed()
+	s.scroll = s.buf.Bounds()
+}
+
+// resetUsed sizes the per-line column bounds to the buffer and marks every
+// column as possibly holding a character, which is always safe.
+func (s *Screen) resetUsed() {
 	s.used = make([]int, s.buf.Height())
 	s.markAllUsed()
-	s.scroll = s.buf.Bounds()
 }
 
 // Width returns the width of the screen.
@@ -131,12 +137,17 @@ func (s *Screen) Clear() {
 // be preserved in history.
 func (s *Screen) ClearWithScrollback() {
 	if s.scrollback != nil {
+		count := 0
 		// Save all lines that have content before clearing
 		for y := 0; y < s.buf.Height(); y++ {
 			line := s.buf.Line(y)
 			if line != nil && !s.isLineEmpty(line) {
 				s.scrollback.Push(line)
+				count++
 			}
+		}
+		if count > 0 && s.cb != nil && s.cb.ScrollbackPush != nil {
+			s.cb.ScrollbackPush(count, s.buf.Width())
 		}
 	}
 	s.Clear()
@@ -208,12 +219,26 @@ func fillLine(line uv.Line, c uv.Cell) {
 
 // setHorizontalMargins sets the horizontal margins.
 func (s *Screen) setHorizontalMargins(left, right int) {
+	if s.buf == nil || s.buf.Width() <= 0 {
+		s.scroll.Min.X = 0
+		s.scroll.Max.X = 0
+		return
+	}
+	left = ordered.Clamp(left, 0, s.buf.Width()-1)
+	right = ordered.Clamp(right, left+1, s.buf.Width())
 	s.scroll.Min.X = left
 	s.scroll.Max.X = right
 }
 
 // setVerticalMargins sets the vertical margins.
 func (s *Screen) setVerticalMargins(top, bottom int) {
+	if s.buf == nil || s.buf.Height() <= 0 {
+		s.scroll.Min.Y = 0
+		s.scroll.Max.Y = 0
+		return
+	}
+	top = ordered.Clamp(top, 0, s.buf.Height()-1)
+	bottom = ordered.Clamp(bottom, top+1, s.buf.Height())
 	s.scroll.Min.Y = top
 	s.scroll.Max.Y = bottom
 }
@@ -457,6 +482,9 @@ func (s *Screen) deleteLines(y, n int) {
 	if fullWidth && s.scrollback != nil && y == scroll.Min.Y {
 		for i := range n {
 			s.scrollback.pushRow(s.buf.Lines[y+i], s.used[y+i])
+		}
+		if s.cb != nil && s.cb.ScrollbackPush != nil {
+			s.cb.ScrollbackPush(n, s.buf.Width())
 		}
 	}
 

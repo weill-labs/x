@@ -73,6 +73,13 @@ func cloneCell(c *uv.Cell) *uv.Cell {
 	return c.Clone()
 }
 
+// Cursor returns the cursor in a concurrency-safe manner.
+func (se *SafeEmulator) Cursor() Cursor {
+	se.mu.RLock()
+	defer se.mu.RUnlock()
+	return se.Emulator.Cursor()
+}
+
 // SendKey sends a key event to the emulator in a concurrency-safe manner.
 //
 // The lock is only held to encode the key: writing to the input pipe blocks

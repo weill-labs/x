@@ -240,8 +240,27 @@ func (e *Emulator) CursorStyle() (style CursorStyle, blink bool) {
 	return e.scr.cur.Style, !e.scr.cur.Steady
 }
 
+// Cursor returns the terminal's current cursor metadata.
+func (e *Emulator) Cursor() Cursor {
+	return e.scr.Cursor()
+}
+
 // Resize resizes the terminal.
 func (e *Emulator) Resize(width int, height int) {
+	oldWidth := e.Width()
+	if width > oldWidth {
+		for i := range e.scrs {
+			// cursorPhantom only applies to the active screen tracked by e.scr.
+			e.scrs[i].resizeWider(width, height, e.scr == &e.scrs[i] && e.atPhantom)
+		}
+		e.tabstops = uv.DefaultTabStops(width)
+		e.atPhantom = false
+		if e.isModeSet(ansi.ModeInBandResize) {
+			_, _ = io.WriteString(e.pw, ansi.InBandResize(e.Height(), e.Width(), 0, 0))
+		}
+		return
+	}
+
 	x, y := e.scr.CursorPosition()
 	if e.atPhantom {
 		if x < width-1 {
@@ -541,6 +560,9 @@ func (e *Emulator) ClearScrollback() {
 	sb := e.Scrollback()
 	if sb != nil {
 		sb.Clear()
+		if e.cb.ScrollbackClear != nil {
+			e.cb.ScrollbackClear()
+		}
 	}
 }
 
