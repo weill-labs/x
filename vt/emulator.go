@@ -198,37 +198,100 @@ func (e *Emulator) WidthMethod() uv.WidthMethod {
 
 // Draw implements the [uv.Drawable] interface.
 //
-// It paints the entire visible screen, not just the lines that changed
-// since the last write: most hosts (including Bubble Tea) rebuild the frame
-// every render pass and diff it themselves, so an incremental paint here
-// would make content vanish between writes.
+// It paints only the spans touched since the last draw and then clears them,
+// so a host that keeps its own frame between draws repaints just what
+// changed. Hosts that rebuild the frame from scratch on every render pass
+// must invalidate the screen first, or content drawn earlier will be missing.
 func (e *Emulator) Draw(scr uv.Screen, area uv.Rectangle) {
 	e.flushExpiredSynchronizedOutput()
+
+	active := e.scr
+	width, height := active.Width(), active.Height()
+	if width == 0 || height == 0 {
+		return
+	}
+
+	dirty := active.Touched()
 	bg := uv.EmptyCell
-	bg.Style.Bg = e.BackgroundColor()
-	screen.FillArea(scr, &bg, area)
-	// One cell is reused for every cell drawn, rather than allocating a copy
-	// of each: screens copy the cells they are given.
-	var c uv.Cell
-	for y := 0; y < e.Height(); y++ {
-		for x := 0; x < e.Width(); {
-			w := 1
-			if cell := e.CellAt(x, y); cell != nil {
-				c = *cell
-				if c.Width > 1 {
-					w = c.Width
-				}
-				if c.Style.Bg == nil && e.bgColor != nil {
-					c.Style.Bg = e.bgColor
-				}
-				if c.Style.Fg == nil && e.fgColor != nil {
-					c.Style.Fg = e.fgColor
-				}
-				scr.SetCell(x+area.Min.X, y+area.Min.Y, &c)
+	bg.Style.Bg = e.defaultBg
+	if e.bgColor != nil {
+		bg.Style.Bg = e.bgColor
+	}
+
+	for y, line := range dirty {
+		if line == nil || y < 0 || y >= height {
+			continue
+		}
+
+		start, end := dirtySpan(line, width)
+		if end <= start {
+			continue
+		}
+
+		start = e.expandDirtyStart(y, start)
+		drawArea := uv.Rect(area.Min.X+start, area.Min.Y+y, end-start, 1)
+		screen.FillArea(scr, &bg, drawArea)
+
+		for x := start; x < end; {
+			cell := active.CellAt(x, y)
+			if cell == nil || cell.IsZero() {
+				x++
+				continue
 			}
+
+			w := max(cell.Width, 1)
+			if cell.Equal(&uv.EmptyCell) {
+				x += w
+				continue
+			}
+
+			drawCell := cell
+			if (drawCell.Style.Bg == nil && e.bgColor != nil) ||
+				(drawCell.Style.Fg == nil && e.fgColor != nil) {
+				drawCell = cell.Clone()
+				if drawCell.Style.Bg == nil && e.bgColor != nil {
+					drawCell.Style.Bg = e.bgColor
+				}
+				if drawCell.Style.Fg == nil && e.fgColor != nil {
+					drawCell.Style.Fg = e.fgColor
+				}
+			}
+			scr.SetCell(x+area.Min.X, y+area.Min.Y, drawCell)
 			x += w
 		}
 	}
+
+	active.ClearTouched()
+}
+
+func dirtySpan(line *uv.LineData, width int) (start, end int) {
+	start = max(line.FirstCell, 0)
+	end = min(line.LastCell, width)
+	if end <= start && start < width {
+		end = start + 1
+	}
+	return start, end
+}
+
+func (e *Emulator) expandDirtyStart(y, start int) int {
+	for start > 0 {
+		cell := e.CellAt(start, y)
+		// A zero cell is the trailing continuation slot of a wide character.
+		// Back up until we reach the leading cell so the redraw does not clip it.
+		if cell != nil && cell.IsZero() {
+			start--
+			continue
+		}
+
+		left := e.CellAt(start-1, y)
+		if left != nil && left.Width > 1 && start-1+left.Width > start {
+			start--
+			continue
+		}
+
+		break
+	}
+	return start
 }
 
 // Height returns the height of the terminal.
