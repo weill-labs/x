@@ -594,11 +594,27 @@ func (s *Screen) blankCell() *uv.Cell {
 	return &c
 }
 
+// eachTouchedLine calls fn for every line touched since the touched state was
+// last cleared, top to bottom. It reads buf.Touched itself rather than a
+// separate index, so it sees every touch however it was made: through the
+// screen, a RenderBuffer method, or a fast path that marks rows directly.
+func (s *Screen) eachTouchedLine(fn func(y int, line *uv.LineData)) {
+	for y, line := range s.buf.Touched {
+		if line != nil {
+			fn(y, line)
+		}
+	}
+}
+
 // touchArea marks all lines in the given area as touched.
 func (s *Screen) touchArea(area uv.Rectangle) {
 	for y := area.Min.Y; y < area.Max.Y; y++ {
-		s.buf.TouchLine(area.Min.X, y, area.Max.X-area.Min.X)
+		s.touchLine(area.Min.X, y, area.Max.X-area.Min.X)
 	}
+}
+
+func (s *Screen) touchLine(x, y, n int) {
+	s.buf.TouchLine(x, y, n)
 }
 
 // invalidate marks the entire screen as dirty.
@@ -612,9 +628,9 @@ func (s *Screen) invalidate() {
 		s.buf.Touched = make([]*uv.LineData, height)
 	} else {
 		s.buf.Touched = s.buf.Touched[:height]
-		for i := range s.buf.Touched {
-			s.buf.Touched[i] = nil
-		}
+	}
+	for i := range s.buf.Touched {
+		s.buf.Touched[i] = nil
 	}
 
 	s.touchArea(s.Bounds())
