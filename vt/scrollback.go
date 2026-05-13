@@ -47,10 +47,10 @@ func (s *Scrollback) pushRow(line uv.Line, used int) {
 		return
 	}
 
-	// Trim trailing empty cells. This helps with wrapping and window
-	// resizing.
+	// Trim trailing blank cells, styled or not. This helps with wrapping
+	// and window resizing.
 	n := min(used, len(line))
-	for n > 0 && isBlank(&line[n-1]) {
+	for n > 0 && isTrailingScrollbackBlank(&line[n-1]) {
 		n--
 	}
 
@@ -198,4 +198,20 @@ func (s *Scrollback) CellAt(x, y int) *uv.Cell {
 		return nil
 	}
 	return &line[x]
+}
+
+// isTrailingScrollbackBlank reports whether c can be trimmed from the end of
+// a line pushed into scrollback: an empty cell or a space, whatever its style
+// (LAB-1803). Zero-width placeholders of wide characters are kept.
+func isTrailingScrollbackBlank(cell *uv.Cell) bool {
+	if cell == nil {
+		return true
+	}
+	if cell.IsZero() || cell.Equal(&uv.EmptyCell) {
+		return true
+	}
+	if cell.Width == 0 {
+		return false
+	}
+	return cell.Content == "" || cell.Content == " "
 }

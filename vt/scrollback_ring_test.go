@@ -82,13 +82,13 @@ func TestScrollbackTrimsBlanks(t *testing.T) {
 		t.Fatalf("expected trailing blanks trimmed to 2 cells, got %d", got)
 	}
 
-	// Blank cells with a background are kept.
+	// Styled blank cells are trimmed too (LAB-1803).
 	line = testLine("ab", 8)
 	line[4].Style.Bg = uv.EmptyCell.Style.Fg // nil: still blank
 	line[6] = uv.Cell{Content: " ", Width: 1, Style: uv.Style{Attrs: uv.AttrReverse}}
 	sb.Push(line)
-	if got := len(sb.Line(1)); got != 7 {
-		t.Fatalf("expected a styled blank to be kept, got %d cells", got)
+	if got := len(sb.Line(1)); got != 2 {
+		t.Fatalf("expected a styled blank tail trimmed to 2 cells, got %d", got)
 	}
 
 	// The pushed line is copied.
