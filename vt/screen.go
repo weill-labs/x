@@ -11,6 +11,8 @@ type Screen struct {
 	cb *Callbacks
 	// The buffer of the screen.
 	buf *uv.RenderBuffer
+	// wrapped marks rows that are soft-wrap continuations of the previous row.
+	wrapped []bool
 	// The cur of the screen.
 	cur, saved Cursor
 	// scroll is the scroll region.
@@ -40,6 +42,7 @@ func NewScreen(w, h int) *Screen {
 	}
 	s.scroll = s.buf.Bounds()
 	s.used = make([]int, h)
+	s.ensureLineWraps(s.buf.Height())
 	s.invalidate()
 	return &s
 }
@@ -53,6 +56,7 @@ func (s *Screen) Reset() {
 	s.cur = Cursor{}
 	s.saved = Cursor{}
 	s.scroll = s.buf.Bounds()
+	s.clearAllLineWraps()
 	s.invalidate()
 }
 
@@ -117,6 +121,8 @@ func (s *Screen) Resize(width int, height int) {
 		s.buf.Resize(width, height)
 	}
 	s.resetUsed()
+	s.resizeLineWraps(height)
+	s.clampCursors(width, height)
 	s.scroll = s.buf.Bounds()
 	s.invalidate()
 }
@@ -191,6 +197,7 @@ func (s *Screen) FillArea(c *uv.Cell, area uv.Rectangle) {
 			}
 		}
 	}
+	s.clearLineWrapsInArea(area)
 	s.touchArea(area)
 }
 
@@ -468,6 +475,7 @@ func (s *Screen) insertLines(y, n int) {
 	if n <= 0 || y < scroll.Min.Y || y >= scroll.Max.Y {
 		return
 	}
+	s.insertLineWraps(y, n, scroll)
 	if s.reference || !s.fullWidth() {
 		s.buf.InsertLineArea(y, n, s.blankCell(), scroll)
 		s.markAllUsed()
@@ -494,6 +502,7 @@ func (s *Screen) deleteLines(y, n int) {
 	}
 	n = min(n, scroll.Max.Y-y)
 	fullWidth := s.fullWidth()
+	defer s.deleteLineWraps(y, n, scroll)
 
 	// Save lines that will be deleted, since they would otherwise be lost
 	// during scroll up operations.
@@ -592,6 +601,120 @@ func (s *Screen) blankCell() *uv.Cell {
 	c := uv.EmptyCell
 	c.Style.Bg = s.cur.Pen.Bg
 	return &c
+}
+
+func (s *Screen) ensureLineWraps(height int) {
+	if height < 0 {
+		height = 0
+	}
+	if cap(s.wrapped) < height {
+		next := make([]bool, height)
+		copy(next, s.wrapped)
+		s.wrapped = next
+		return
+	}
+
+	oldLen := len(s.wrapped)
+	s.wrapped = s.wrapped[:height]
+	for y := oldLen; y < height; y++ {
+		s.wrapped[y] = false
+	}
+}
+
+func (s *Screen) resizeLineWraps(height int) {
+	s.ensureLineWraps(height)
+	if len(s.wrapped) > 0 {
+		s.wrapped[0] = false
+	}
+}
+
+func (s *Screen) clearAllLineWraps() {
+	s.ensureLineWraps(s.buf.Height())
+	for y := range s.wrapped {
+		s.wrapped[y] = false
+	}
+}
+
+func (s *Screen) clearLineWrapsInArea(area uv.Rectangle) {
+	if area.Min.X > 0 {
+		return
+	}
+	s.ensureLineWraps(s.buf.Height())
+	minY := max(area.Min.Y, 0)
+	maxY := min(area.Max.Y, len(s.wrapped))
+	for y := minY; y < maxY; y++ {
+		s.wrapped[y] = false
+	}
+}
+
+func (s *Screen) setLineWrapped(y int, wrapped bool) {
+	if s.buf == nil || y < 0 || y >= s.buf.Height() {
+		return
+	}
+	s.ensureLineWraps(s.buf.Height())
+	s.wrapped[y] = wrapped && y > 0
+}
+
+func (s *Screen) lineWrapped(y int) bool {
+	return y > 0 && y < len(s.wrapped) && s.wrapped[y]
+}
+
+func (s *Screen) replaceLineWraps(wrapped []bool, start, height int) {
+	if height < 0 {
+		height = 0
+	}
+	s.wrapped = make([]bool, height)
+	for y := 0; y < height; y++ {
+		src := start + y
+		if src >= 0 && src < len(wrapped) {
+			s.wrapped[y] = wrapped[src]
+		}
+	}
+	if len(s.wrapped) > 0 {
+		s.wrapped[0] = false
+	}
+}
+
+func (s *Screen) insertLineWraps(y, n int, area uv.Rectangle) {
+	s.ensureLineWraps(s.buf.Height())
+	top := max(y, area.Min.Y)
+	bottom := min(area.Max.Y, len(s.wrapped))
+	if top < 0 || top >= bottom {
+		return
+	}
+	n = min(n, bottom-top)
+	if n <= 0 {
+		return
+	}
+
+	copy(s.wrapped[top+n:bottom], s.wrapped[top:bottom-n])
+	for row := top; row < top+n; row++ {
+		s.wrapped[row] = false
+	}
+	if top+n < bottom {
+		s.wrapped[top+n] = false
+	}
+}
+
+func (s *Screen) deleteLineWraps(y, n int, area uv.Rectangle) {
+	s.ensureLineWraps(s.buf.Height())
+	top := max(y, area.Min.Y)
+	bottom := min(area.Max.Y, len(s.wrapped))
+	if top < 0 || top >= bottom {
+		return
+	}
+	n = min(n, bottom-top)
+	if n <= 0 {
+		return
+	}
+
+	copy(s.wrapped[top:bottom-n], s.wrapped[top+n:bottom])
+	for row := bottom - n; row < bottom; row++ {
+		s.wrapped[row] = false
+	}
+	if top < bottom {
+		s.wrapped[top] = false
+	}
 }
 
 // eachTouchedLine calls fn for every line touched since the touched state was

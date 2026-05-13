@@ -187,10 +187,17 @@ func (e *Emulator) printASCIICells(chars []byte) {
 	cell := uv.Cell{Width: 1, Style: scr.cursorPen(), Link: scr.cursorLink()}
 	for _, c := range chars {
 		x, y := scr.CursorPosition()
+		wrapped := false
 		if e.atPhantom && awm {
 			e.index()
 			_, y = scr.CursorPosition()
 			x = 0
+			wrapped = true
+		}
+		// As in handleGrapheme, the first column records whether the row
+		// continues the one above by autowrap or starts fresh.
+		if x == 0 {
+			scr.setLineWrapped(y, wrapped)
 		}
 
 		cell.Content = asciiStrings[c]
@@ -228,6 +235,7 @@ func (e *Emulator) handleGrapheme(content string, width int) {
 	}
 
 	x, y := e.scr.CursorPosition()
+	wrapped := false
 	if e.atPhantom && awm {
 		// moves cursor down similar to [Terminal.linefeed] except it doesn't
 		// respects [ansi.LNM] mode.
@@ -235,6 +243,7 @@ func (e *Emulator) handleGrapheme(content string, width int) {
 		e.index()
 		_, y = e.scr.CursorPosition()
 		x = 0
+		wrapped = true
 	}
 
 	// A single shift applies to the next character, whatever that character
@@ -267,6 +276,9 @@ func (e *Emulator) handleGrapheme(content string, width int) {
 		e.lastChar, _ = utf8.DecodeRuneInString(content)
 	}
 
+	if x == 0 {
+		e.scr.setLineWrapped(y, wrapped)
+	}
 	e.scr.SetCell(x, y, &cell)
 
 	// Handle phantom state at the end of the line
