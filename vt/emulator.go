@@ -42,20 +42,22 @@ type Emulator struct {
 
 	// Terminal modes.
 	modes ansi.Modes
+	// Modes checked for every character or line, kept in step with modes by
+	// setMode so that checking them doesn't cost a map lookup.
+	autoWrap, lineFeedNewLine, originMode bool
 
 	// The last written character.
 	lastChar rune // either ansi.Rune or ansi.Grapheme
-	// A slice of runes to compose a grapheme.
-	grapheme []rune
-	// Reusable printable content for the print path.
-	printContent *printContentCache
+	// The bytes of a grapheme cluster still being composed. Bytes rather than
+	// runes, so the segmenter can read the buffer without a conversion on
+	// every character.
+	grapheme []byte
+	// clusters interns the non-ASCII grapheme clusters printed.
+	clusters map[string]clusterInfo
 
 	// The ANSI parser to use.
 	parser *ansi.Parser
-	// The last parser state.
-	lastState parser.State
-
-	cb Callbacks
+	cb     Callbacks
 
 	// The terminal's icon name and title.
 	iconName, title string
@@ -73,12 +75,17 @@ type Emulator struct {
 	gl, gr  int
 	gsingle int // temporarily select GL or GR
 
-	// Indicates if the terminal is closed.
+	// Indicates if the terminal is closed. Atomic, since Read is not
+	// serialized with Close by [SafeEmulator].
 	closed atomic.Bool
 
 	// atPhantom indicates if the cursor is out of bounds.
 	// When true, and a character is written, the cursor is moved to the next line.
 	atPhantom bool
+
+	// reference makes the emulator take no fast paths, for tests to compare
+	// them with the plain implementations.
+	reference bool
 
 	// Synchronized output temporarily buffers PTY output after DECSET ?2026.
 	syncOutputActive   bool
@@ -90,6 +97,10 @@ type Emulator struct {
 
 var _ Terminal = (*Emulator)(nil)
 
+// defaultParserDataSize caps OSC, DCS, SOS, PM, and APC payload data retained
+// by each emulator's ANSI parser.
+const defaultParserDataSize = 128 * 1024
+
 // NewEmulator creates a new virtual terminal emulator.
 func NewEmulator(w, h int) *Emulator {
 	t := new(Emulator)
@@ -100,7 +111,7 @@ func NewEmulator(w, h int) *Emulator {
 	t.scrs[1].cb = &t.cb
 	t.parser = ansi.NewParser()
 	t.parser.SetParamsSize(parser.MaxParamsSize)
-	t.parser.SetDataSize(1024 * 1024 * 4) // 4MB data buffer
+	t.parser.SetDataSize(defaultParserDataSize)
 	t.parser.SetHandler(ansi.Handler{
 		Print:     t.handlePrint,
 		Execute:   t.handleControl,
@@ -118,7 +129,6 @@ func NewEmulator(w, h int) *Emulator {
 	t.registerDefaultHandlers()
 	t.syncOutputTimeout = defaultSynchronizedOutputTimeout
 	t.now = time.Now
-	t.printContent = newPrintContentCache()
 
 	// Default colors
 	t.defaultFg = color.White
@@ -211,6 +221,11 @@ func (e *Emulator) WidthMethod() uv.WidthMethod {
 }
 
 // Draw implements the [uv.Drawable] interface.
+//
+// It paints only the spans touched since the last draw and then clears them,
+// so a host that keeps its own frame between draws repaints just what
+// changed. Hosts that rebuild the frame from scratch on every render pass
+// must invalidate the screen first, or content drawn earlier will be missing.
 func (e *Emulator) Draw(scr uv.Screen, area uv.Rectangle) {
 	e.flushExpiredSynchronizedOutput()
 
@@ -321,6 +336,18 @@ func (e *Emulator) CursorPosition() uv.Position {
 	return uv.Pos(x, y)
 }
 
+// CursorHidden reports whether the cursor is currently hidden. Full-screen
+// TUIs hide the cursor constantly, and a host that renders the cursor on
+// top of this emulator must respect that or it will show a phantom cursor.
+func (e *Emulator) CursorHidden() bool {
+	return e.scr.cur.Hidden
+}
+
+// CursorStyle returns the current cursor style and whether it is blinking.
+func (e *Emulator) CursorStyle() (style CursorStyle, blink bool) {
+	return e.scr.cur.Style, !e.scr.cur.Steady
+}
+
 // Cursor returns the terminal's current cursor metadata.
 func (e *Emulator) Cursor() Cursor {
 	return e.scr.Cursor()
@@ -402,17 +429,28 @@ func (e *Emulator) InputPipe() io.Writer {
 // If bracketed paste mode is enabled, the text is bracketed with the
 // appropriate escape sequences.
 func (e *Emulator) Paste(text string) {
-	if e.isModeSet(ansi.ModeBracketedPaste) {
-		_, _ = io.WriteString(e.pw, ansi.BracketedPasteStart)
-		defer io.WriteString(e.pw, ansi.BracketedPasteEnd) //nolint:errcheck
-	}
+	e.sendInput(pasteSequence(text, e.isModeSet(ansi.ModeBracketedPaste)))
+}
 
-	_, _ = io.WriteString(e.pw, text)
+// pasteSequence returns the bytes pasting text sends to the program.
+func pasteSequence(text string, bracketed bool) string {
+	if bracketed {
+		return ansi.BracketedPasteStart + text + ansi.BracketedPasteEnd
+	}
+	return text
 }
 
 // SendText sends arbitrary text to the terminal.
 func (e *Emulator) SendText(text string) {
-	_, _ = io.WriteString(e.pw, text)
+	e.sendInput(text)
+}
+
+// sendInput writes s to the input pipe. Empty writes are skipped, as they
+// would block until the next read.
+func (e *Emulator) sendInput(s string) {
+	if s != "" {
+		_, _ = io.WriteString(e.pw, s)
+	}
 }
 
 // SendKeys sends multiple keys to the terminal.
@@ -522,7 +560,7 @@ func (e *Emulator) IndexedColor(i int) color.Color {
 	c := e.colors[i]
 	if c == nil {
 		// Return the default color.
-		return ansi.IndexedColor(i) //nolint:gosec
+		return ansi.IndexedColor(i)
 	}
 
 	return c

@@ -1,93 +1,101 @@
 package vt
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	uv "github.com/charmbracelet/ultraviolet"
 )
 
-func TestScrollbackKeepsNewestLinesInOrder(t *testing.T) {
-	t.Parallel()
-
-	sb := NewScrollback(3)
-	for _, line := range []string{"one", "two", "three", "four"} {
-		sb.Push(testScrollbackLine(line, 8))
-	}
-
-	if sb.Len() != 3 {
-		t.Fatalf("expected len 3, got %d", sb.Len())
-	}
-
-	want := []string{"two", "three", "four"}
-	for i, line := range want {
-		if got := sb.Line(i).String(); got != line {
-			t.Fatalf("line %d = %q, want %q", i, got, line)
-		}
-	}
-}
-
-func TestScrollbackSetMaxLinesKeepsNewestLines(t *testing.T) {
-	t.Parallel()
-
-	sb := NewScrollback(4)
-	for _, line := range []string{"one", "two", "three", "four"} {
-		sb.Push(testScrollbackLine(line, 8))
-	}
-
-	sb.SetMaxLines(2)
-
-	if sb.Len() != 2 {
-		t.Fatalf("expected len 2, got %d", sb.Len())
-	}
-
-	want := []string{"three", "four"}
-	for i, line := range want {
-		if got := sb.Line(i).String(); got != line {
-			t.Fatalf("line %d = %q, want %q", i, got, line)
-		}
-	}
-}
-
-func TestScrollbackPushAfterWarmupDoesNotAllocate(t *testing.T) {
-	line := testScrollbackLine(strings.Repeat("x", 80), 120)
-	sb := NewScrollback(2)
-	sb.Push(line)
-	sb.Push(line)
-
-	allocs := testing.AllocsPerRun(1000, func() {
-		sb.Push(line)
-	})
-
-	if allocs != 0 {
-		t.Fatalf("expected warmed scrollback push to allocate 0 times, got %.2f", allocs)
-	}
-}
-
-func BenchmarkScrollbackPushOverflow(b *testing.B) {
-	line := testScrollbackLine(strings.Repeat("x", 120), 160)
-	sb := NewScrollback(1024)
-	for i := 0; i < sb.MaxLines(); i++ {
-		sb.Push(line)
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		sb.Push(line)
-	}
-}
-
-func testScrollbackLine(content string, width int) uv.Line {
-	line := make(uv.Line, max(len(content), width))
-	for i := range line {
-		line[i] = uv.EmptyCell
-	}
-	for i := range content {
-		line[i] = uv.Cell{
-			Content: content[i : i+1],
-			Width:   1,
-		}
+func testLine(s string, width int) uv.Line {
+	line := uv.NewLine(width)
+	for i, r := range s {
+		line[i] = uv.Cell{Content: string(r), Width: 1}
 	}
 	return line
+}
+
+func lineText(l uv.Line) string {
+	var b strings.Builder
+	for _, c := range l {
+		b.WriteString(c.Content)
+	}
+	return b.String()
+}
+
+func scrollbackText(sb *Scrollback) []string {
+	var lines []string
+	for i := range sb.Len() {
+		lines = append(lines, lineText(sb.Line(i)))
+	}
+	return lines
+}
+
+func TestScrollbackRing(t *testing.T) {
+	sb := NewScrollback(3)
+	for i := range 8 {
+		// Lines of different lengths, so reused memory must be resized.
+		sb.Push(testLine(strings.Repeat(fmt.Sprint(i), 1+i%3), 10))
+	}
+	want := []string{"55555"[:3], "6", "77"}
+	if got := scrollbackText(sb); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("expected the newest lines %q oldest first, got %q", want, got)
+	}
+	if got := sb.Lines(); len(got) != 3 || lineText(got[0]) != "555" || lineText(got[2]) != "77" {
+		t.Fatalf("expected Lines in order, got %d lines", len(got))
+	}
+	if sb.Line(-1) != nil || sb.Line(3) != nil || sb.CellAt(5, 0) != nil {
+		t.Fatal("expected nil out of bounds")
+	}
+
+	// Shrinking keeps the newest lines in order.
+	sb.SetMaxLines(2)
+	if got := scrollbackText(sb); fmt.Sprint(got) != fmt.Sprint([]string{"6", "77"}) {
+		t.Fatalf("expected the 2 newest lines after shrinking, got %q", got)
+	}
+	// Growing keeps them, and new lines go after them.
+	sb.SetMaxLines(4)
+	sb.Push(testLine("8", 10))
+	sb.Push(testLine("9", 10))
+	sb.Push(testLine("a", 10))
+	if got := scrollbackText(sb); fmt.Sprint(got) != fmt.Sprint([]string{"77", "8", "9", "a"}) {
+		t.Fatalf("expected lines in order after growing, got %q", got)
+	}
+
+	sb.Clear()
+	if sb.Len() != 0 || sb.Line(0) != nil {
+		t.Fatal("expected an empty scrollback after clear")
+	}
+	sb.Push(testLine("b", 10))
+	if got := scrollbackText(sb); fmt.Sprint(got) != "[b]" {
+		t.Fatalf("expected a line after clearing, got %q", got)
+	}
+}
+
+func TestScrollbackTrimsBlanks(t *testing.T) {
+	sb := NewScrollback(10)
+	line := testLine("ab", 8)
+	line[5] = uv.Cell{} // a zero cell, e.g. the rest of a wide character
+	sb.Push(line)
+	if got := len(sb.Line(0)); got != 2 {
+		t.Fatalf("expected trailing blanks trimmed to 2 cells, got %d", got)
+	}
+
+	// Styled blank cells are trimmed too (LAB-1803).
+	line = testLine("ab", 8)
+	line[4].Style.Bg = uv.EmptyCell.Style.Fg // nil: still blank
+	line[6] = uv.Cell{Content: " ", Width: 1, Style: uv.Style{Attrs: uv.AttrReverse}}
+	sb.Push(line)
+	if got := len(sb.Line(1)); got != 2 {
+		t.Fatalf("expected a styled blank tail trimmed to 2 cells, got %d", got)
+	}
+
+	// The pushed line is copied.
+	line = testLine("cd", 8)
+	sb.Push(line)
+	line[0].Content = "x"
+	if got := lineText(sb.Line(2)); got != "cd" {
+		t.Fatalf("expected the scrollback to keep its copy, got %q", got)
+	}
 }

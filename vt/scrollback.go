@@ -1,6 +1,8 @@
 package vt
 
 import (
+	"slices"
+
 	uv "github.com/charmbracelet/ultraviolet"
 )
 
@@ -8,8 +10,14 @@ import (
 const DefaultScrollbackSize = 10000
 
 // Scrollback represents a scrollback buffer that stores lines scrolled off the screen.
+//
+// It is a ring buffer: once full, each new line replaces the oldest one in
+// place, so adding a line costs the same however many lines are kept.
 type Scrollback struct {
-	lines    scrollbackRing
+	// lines holds the lines, oldest at head once the buffer is full. Until
+	// then head is 0 and new lines are appended.
+	lines    []uv.Line
+	head     int
 	maxLines int
 }
 
@@ -19,19 +27,74 @@ func NewScrollback(maxLines int) *Scrollback {
 		maxLines = DefaultScrollbackSize
 	}
 	return &Scrollback{
-		lines:    newScrollbackRing(maxLines),
+		lines:    make([]uv.Line, 0, min(maxLines, 1000)), // Pre-allocate reasonable capacity
 		maxLines: maxLines,
 	}
 }
 
 // Push adds a line to the scrollback buffer.
 // If the buffer is full, the oldest line is removed.
+//
+// The line is copied, so the caller may reuse it.
 func (s *Scrollback) Push(line uv.Line) {
+	s.pushRow(line, len(line))
+}
+
+// pushRow is Push for a line that is known to be blank from column used on,
+// which saves looking at the blank cells to trim them.
+func (s *Scrollback) pushRow(line uv.Line, used int) {
 	if s == nil || s.maxLines <= 0 {
 		return
 	}
 
-	s.lines.push(trimTrailingEmptyCells(line))
+	// Trim trailing blank cells, styled or not. This helps with wrapping
+	// and window resizing.
+	n := min(used, len(line))
+	for n > 0 && isTrailingScrollbackBlank(&line[n-1]) {
+		n--
+	}
+
+	if len(s.lines) < s.maxLines {
+		s.lines = append(s.lines, slices.Clone(line[:n]))
+		return
+	}
+
+	// Replace the oldest line, reusing its memory when it is large enough.
+	old := s.lines[s.head]
+	if cap(old) >= n {
+		old = old[:n]
+		copy(old, line[:n])
+		// Drop what the rest of the old line referenced.
+		clear(old[n:cap(old)])
+	} else {
+		old = slices.Clone(line[:n])
+	}
+	s.lines[s.head] = old
+	s.head++
+	if s.head == len(s.lines) {
+		s.head = 0
+	}
+}
+
+// isBlank reports whether c is a zero cell or equal to [uv.EmptyCell]. It is
+// the same as checking c.IsZero() || c.Equal(&uv.EmptyCell), without
+// comparing colors.
+func isBlank(c *uv.Cell) bool {
+	switch c.Width {
+	case 1:
+		if len(c.Content) != 1 || c.Content[0] != ' ' {
+			return false
+		}
+	case 0:
+		if len(c.Content) != 0 {
+			return false
+		}
+	default:
+		return false
+	}
+	return c.Style.Fg == nil && c.Style.Bg == nil && c.Style.UnderlineColor == nil &&
+		c.Style.Attrs == 0 && c.Style.Underline == uv.UnderlineNone &&
+		len(c.Link.URL) == 0 && len(c.Link.Params) == 0
 }
 
 // PushN adds n lines from the buffer starting at line y to the scrollback.
@@ -52,7 +115,7 @@ func (s *Scrollback) Len() int {
 	if s == nil {
 		return 0
 	}
-	return s.lines.len
+	return len(s.lines)
 }
 
 // MaxLines returns the maximum number of lines the scrollback buffer can hold.
@@ -70,27 +133,50 @@ func (s *Scrollback) SetMaxLines(maxLines int) {
 		return
 	}
 
+	lines := s.Lines()
+	if len(lines) > maxLines {
+		// Remove oldest lines
+		lines = lines[len(lines)-maxLines:]
+	}
+	// Copy the lines in order into a new buffer, which also lets go of the
+	// lines that were removed.
+	s.lines = append(make([]uv.Line, 0, max(len(lines), min(maxLines, 1000))), lines...)
+	s.head = 0
 	s.maxLines = maxLines
-	s.lines.resize(maxLines)
 }
 
 // Line returns the line at the given index.
 // Index 0 is the oldest line, Len()-1 is the most recent.
 // Returns nil if index is out of bounds.
+//
+// The line belongs to the scrollback buffer and may be overwritten once
+// another line is added.
 func (s *Scrollback) Line(index int) uv.Line {
-	if s == nil {
+	if s == nil || index < 0 || index >= len(s.lines) {
 		return nil
 	}
-	return s.lines.line(index)
+	index += s.head
+	if index >= len(s.lines) {
+		index -= len(s.lines)
+	}
+	return s.lines[index]
 }
 
 // Lines returns all lines in the scrollback buffer.
 // Index 0 is the oldest line.
+//
+// The lines belong to the scrollback buffer and may be overwritten once
+// another line is added.
 func (s *Scrollback) Lines() []uv.Line {
 	if s == nil {
 		return nil
 	}
-	return s.lines.orderedLines()
+	if s.head == 0 {
+		return s.lines
+	}
+	lines := make([]uv.Line, 0, len(s.lines))
+	lines = append(lines, s.lines[s.head:]...)
+	return append(lines, s.lines[:s.head]...)
 }
 
 // Clear removes all lines from the scrollback buffer.
@@ -98,7 +184,9 @@ func (s *Scrollback) Clear() {
 	if s == nil {
 		return
 	}
-	s.lines.clear()
+	clear(s.lines)
+	s.lines = s.lines[:0]
+	s.head = 0
 }
 
 // CellAt returns the cell at the given position in the scrollback buffer.
@@ -112,15 +200,18 @@ func (s *Scrollback) CellAt(x, y int) *uv.Cell {
 	return &line[x]
 }
 
-func trimTrailingEmptyCells(line uv.Line) uv.Line {
-	lastNonEmpty := -1
-	for i := len(line) - 1; i >= 0; i-- {
-		c := &line[i]
-		if !c.IsZero() && !c.Equal(&uv.EmptyCell) {
-			lastNonEmpty = i
-			break
-		}
+// isTrailingScrollbackBlank reports whether c can be trimmed from the end of
+// a line pushed into scrollback: an empty cell or a space, whatever its style
+// (LAB-1803). Zero-width placeholders of wide characters are kept.
+func isTrailingScrollbackBlank(cell *uv.Cell) bool {
+	if cell == nil {
+		return true
 	}
-
-	return line[:lastNonEmpty+1]
+	if cell.IsZero() || cell.Equal(&uv.EmptyCell) {
+		return true
+	}
+	if cell.Width == 0 {
+		return false
+	}
+	return cell.Content == "" || cell.Content == " "
 }

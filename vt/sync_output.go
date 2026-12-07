@@ -3,6 +3,7 @@ package vt
 import (
 	"bytes"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/ansi/parser"
@@ -78,19 +79,43 @@ func (e *Emulator) bufferSynchronizedOutput(p []byte) {
 }
 
 func (e *Emulator) parseBytes(p []byte) {
-	for i := range p {
-		e.parser.Advance(p[i])
-		state := e.parser.State()
-		if len(e.grapheme) > 0 {
-			if (e.lastState == parser.GroundState && state != parser.Utf8State) || i == len(p)-1 {
-				e.flushGrapheme()
+	for i := 0; i < len(p); {
+		// Runs of printable ASCII outside of any sequence are by far the most
+		// common input, and are printed without going through the parser one
+		// byte at a time. Neither fast path can start synchronized output, so
+		// only bytes that go through the parser need the check below.
+		if !e.reference && e.parser.State() == parser.GroundState {
+			if b := p[i]; printableASCII(rune(b)) {
+				j := i + 1
+				for j < len(p) && printableASCII(rune(p[j])) {
+					j++
+				}
+				e.printASCII(p[i:j])
+				i = j
+				continue
+			} else if b >= 0xC2 && b <= 0xF4 {
+				// So is a complete, valid UTF-8 character, which the parser
+				// would collect a byte at a time and print the same way.
+				// Partial and invalid ones are left to the parser.
+				if r, n := utf8.DecodeRune(p[i:]); n > 1 {
+					e.handlePrint(r)
+					i += n
+					continue
+				}
 			}
 		}
-		e.lastState = state
+		e.parser.Advance(p[i])
+		i++
 		if e.syncOutputActive {
-			e.bufferSynchronizedOutput(p[i+1:])
-			return
+			e.bufferSynchronizedOutput(p[i:])
+			break
 		}
+	}
+	// Flush the last cluster once the whole slice is written. Every sequence
+	// handler flushes on its own way in, so a cluster only has to survive
+	// until either the next printable character extends it or the write ends.
+	if len(e.grapheme) > 0 {
+		e.flushGrapheme()
 	}
 }
 

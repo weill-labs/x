@@ -14,6 +14,7 @@ type reflowPosition struct {
 func (s *Screen) resizeWider(width, height int, cursorPhantom bool) {
 	if s.buf == nil {
 		s.buf = uv.NewRenderBuffer(width, height)
+		s.resetUsed()
 		s.scroll = s.buf.Bounds()
 		return
 	}
@@ -38,6 +39,7 @@ func (s *Screen) resizeWider(width, height int, cursorPhantom bool) {
 	}
 
 	s.buf = next
+	s.resetUsed()
 	s.replaceLineWraps(lineWraps, 0, height)
 	s.scroll = s.buf.Bounds()
 	s.cur.X, s.cur.Y = clampReflowCursor(cursor, width, height)
@@ -50,12 +52,14 @@ func (s *Screen) resizePlain(width, height int) {
 	s.resizeLineWraps(height)
 	s.clampCursors(width, height)
 	s.buf.Touched = nil
+	s.resetUsed()
 	s.scroll = s.buf.Bounds()
 }
 
 func (s *Screen) resizeNarrow(width, height int, saveTruncated bool, cursorPhantom bool) {
 	if s.buf == nil {
 		s.buf = uv.NewRenderBuffer(width, height)
+		s.resetUsed()
 		s.ensureLineWraps(height)
 		s.scroll = s.buf.Bounds()
 		return
@@ -80,6 +84,7 @@ func (s *Screen) resizeNarrow(width, height int, saveTruncated bool, cursorPhant
 	}
 
 	s.buf = next
+	s.resetUsed()
 	s.replaceLineWraps(lineWraps, start, height)
 	s.scroll = s.buf.Bounds()
 	cursor.Y -= start

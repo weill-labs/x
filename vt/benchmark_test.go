@@ -93,7 +93,7 @@ func BenchmarkTouchedIterate(b *testing.B) {
 	}
 }
 
-func BenchmarkDraw(b *testing.B) {
+func BenchmarkDrawInvalidated(b *testing.B) {
 	payload := benchmarkPayload(b, benchmarkPayload32K)
 	e := benchmarkPreparedEmulator(b, payload)
 	dst := uv.NewScreenBuffer(benchmarkWidth, benchmarkHeight)
