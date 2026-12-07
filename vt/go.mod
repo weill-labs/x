@@ -1,4 +1,3 @@
-// Deprecated: use charm.land/cvt instead.
 module github.com/charmbracelet/x/vt
 
 go 1.24.2
